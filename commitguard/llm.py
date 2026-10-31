@@ -1,13 +1,14 @@
-import logging, os
-import sys
-
 import asyncio
-from langchain_openai import ChatOpenAI
+import logging
+import os
+import sys
+from importlib.resources import files
+from typing import Literal
+
 from dotenv import load_dotenv
 from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.prompts import ChatPromptTemplate
-
-from typing import List, Literal
+from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
 load_dotenv()
@@ -27,13 +28,14 @@ Severity = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 
 
 class Finding(BaseModel):
+    finding_id: str = Field(description="Exact ID of the input record")
     level: Severity = Field(description="Severity level")
     message: str = Field(description="Short title/description")
     evidence: str = Field(description="Exact matched snippet from input")
 
 
 class FindingsReport(BaseModel):
-    findings: List[Finding] = Field(default_factory=list)
+    findings: list[Finding] = Field(default_factory=list)
 
 parser = PydanticOutputParser(pydantic_object=FindingsReport)
 
@@ -44,42 +46,43 @@ txt = """
     requests.get(url, verify=False)
     """
 
-prompt = ChatPromptTemplate.from_messages([
-    ("system",
-     "You are a deterministic security analyzer for code diffs.\n"
-     "Classify security risk for the provided input.\n\n"
-     "Severity:\n"
-     "- HIGH: real secrets/credentials (API keys, tokens, passwords, private keys, AWS keys, GitHub tokens).\n"
-     "- MEDIUM: risky configs or possible secrets (JWT-like strings, test tokens, --insecure, verify=False, disabling TLS checks).\n"
-     "- LOW: suspicious but likely non-exploitable (dummy/sample secrets, password variable names without real secret).\n\n"
-     "Output rules:\n"
-     "- Return ONLY valid JSON.\n"
-     "- JSON must strictly match the provided schema and types.\n"
-     "- Do NOT include any extra keys, markdown, comments, or surrounding text.\n"
-     "- If something is unclear, still produce the best possible JSON that matches the schema."),
-    ("human",
-     "Analyze this input:\n\n"
-     "{input}\n\n"
-     "{format_instructions}")
-]).partial(format_instructions=parser.get_format_instructions())
+system_prompt = (
+    files("commitguard")
+    .joinpath("prompts/security_review_prompt.md")
+    .read_text(encoding="utf-8")
+)
+
+prompt = ChatPromptTemplate.from_messages(
+    [
+        ("system", "{system_prompt}"),
+        (
+            "human",
+            "Analyze these records:\n\n"
+            "{input}\n\n"
+            "{format_instructions}"
+        ),
+    ]).partial(
+        system_prompt=system_prompt,
+        format_instructions=parser.get_format_instructions()
+    )
 
 chain = prompt | llm | parser
 
-def run_batches_sequential(batches: List[str]):
+def run_batches_sequential(batches: list[str]):
 
     responses = []
     for i, b in enumerate(batches, start=1):
         try:
             log.info(f"LLM: Running batch {i}/{len(batches)} sequentially")
             report: FindingsReport = chain.invoke({"input": b})
-            responses.extend(report.findings)
+            responses.append(report)
         except Exception as e:
             log.error(f"LLM: Error while running query {type(e).__name__}: {e}")
             sys.exit(1)
 
     return responses
 
-async def run_batches_async(batches: List[str], concurrency: int = 10):
+async def run_batches_async(batches: list[str], concurrency: int = 10):
 
     total = len(batches)
     if total == 0:
@@ -102,31 +105,31 @@ async def run_batches_async(batches: List[str], concurrency: int = 10):
     return await asyncio.gather(*tasks)
 
 
-def run_llm(text: List[str], batch_size : int = 6000, token_factor : float = 0.3, async_requests = True):
+def run_llm(text: list[str], batch_size : int = 6000, token_factor : float = 0.3, async_requests = True) -> FindingsReport:
 
     batches = make_batches(text, batch_size, token_factor)
     log.info(f"LLM Configuration - Batches:{len(batches)} (Batch Size:{batch_size}, Token factor: {token_factor}), Model:{llm.model_name})")
     log.info("LLM: Running using default prompt")
 
     if async_requests:
-        response: List[FindingsReport] = asyncio.run(run_batches_async(batches, concurrency=10))
+        response: list[FindingsReport] = asyncio.run(run_batches_async(batches, concurrency=10))
     else:
-        response: List[FindingsReport] = run_batches_sequential(batches)
+        response: list[FindingsReport] = run_batches_sequential(batches)
 
     merged = []
     for r in response:
         merged.extend(r.findings)
 
-    return convert_to_str(FindingsReport(findings=merged))
+    return FindingsReport(findings=merged)
 
 
 
-def make_batches(text: List[str] , batch_size: int = 6000, token_factor: float = 0.3):
+def make_batches(text: list[str] , batch_size: int = 6000, token_factor: float = 0.3):
 
     symbols_amount = 0
     curr_batch = ""
 
-    batches: List[str] = []
+    batches: list[str] = []
 
     for line in text:
         if symbols_amount + len(line) * token_factor > batch_size:
